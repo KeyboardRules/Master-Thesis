@@ -24,9 +24,11 @@ cd ~/thesis/Master-Thesis && git pull && . .venv/bin/activate
 python -m unittest discover -s build/tests
 # 1) đo kích thước PHP từng repo (chỉ git checkout, không build E-CPG) để chọn ngưỡng
 python build/run_phase2.py --measure-only --split test
-#    -> in bảng KB + "largest completed / smallest retired"; chọn N nằm giữa 2 nhóm
+#    -> kết quả 2026-12-30: completed lớn nhất 10054 KB, retired nhỏ nhất 502 KB (2 nhóm chồng nhau:
+#       có mẫu bị loại vì lỗi khác, không phải vì to). Chọn N = 10240 (10 MB): giữ mọi repo v1 đã chạy được.
 # 2) thử ĐÚNG 1 mẫu rồi kiểm tra corpus
-python build/run_phase2.py --split test --max-php-kb N --limit 1
+#    (repo nhỏ, ở v1 có 8 lát cắt đi qua dòng được vá -> kiểm tra được nhãn mới)
+python build/run_phase2.py --split test --max-php-kb N --ids GHSA-7mg5-rw39-q67f
 python build/corpus_stats.py build/ft_dataset_v2.jsonl        # phải in "OK: ..."
 # 3) chạy hết (resume được; mẫu quá lớn ghi vào phase2_out_of_scope_v2.json)
 python build/run_phase2.py --split all --max-php-kb N
@@ -69,7 +71,7 @@ và đã bị thay bằng corpus v2 (code xong, chưa chạy trên E-CPG thật)
 1. `python -m unittest discover -s build/tests` phải pass.
 2. `python build/run_phase2.py --measure-only --split test`, đề xuất ngưỡng --max-php-kb từ bảng
    (giữa repo v1 đã xong và repo bị retired), giải thích lựa chọn.
-3. `python build/run_phase2.py --split test --max-php-kb <N> --limit 1`, rồi
+3. `python build/run_phase2.py --split test --max-php-kb <N> --ids GHSA-7mg5-rw39-q67f`, rồi
    `python build/corpus_stats.py build/ft_dataset_v2.jsonl`. Đọc vài prompt thật: code gốc có
    tham số, không có /tmp/p2, nhãn patch/background hợp lý. Sửa nếu API thật khác (# VERIFY).
    DỪNG cho tôi duyệt trước khi chạy toàn bộ.

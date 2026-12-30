@@ -257,6 +257,8 @@ def main():
                     help="v1 checkpoint, only used by --measure-only to label sizes")
     ap.add_argument("--split", choices=["train", "val", "test", "all"], default="all")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--ids", default="",
+                    help="comma-separated sample ids to process (e.g. a small known-good trial)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--measure-only", action="store_true",
                     help="only record each sample's PHP size (no E-CPG), then print a table")
@@ -269,6 +271,12 @@ def main():
     id2split = {i: s for s in ("train", "val", "test") for i in splits[s]["ids"]}
     if args.split != "all":
         index = [s for s in index if id2split.get(s["id"]) == args.split]
+    if args.ids:
+        want = {i.strip() for i in args.ids.split(",") if i.strip()}
+        missing = want - {s["id"] for s in index}
+        if missing:
+            raise SystemExit(f"not in split={args.split}: {sorted(missing)}")
+        index = [s for s in index if s["id"] in want]
 
     done = set(_load_json(args.state, []))
     # Persistent per-sample attempt counter. Some samples can never succeed on this hardware
@@ -327,8 +335,8 @@ def main():
     remaining = [s for s in index
                  if s["id"] not in done and s["id"] not in scope
                  and not (args.max_attempts > 0 and attempts.get(s["id"], 0) >= args.max_attempts)]
-    if args.limit:
-        print(f"--limit run finished -> {args.out} (run without --limit to continue)", flush=True)
+    if args.limit or args.ids:                       # partial run: never write the sentinel
+        print(f"trial run finished -> {args.out} (run without --limit/--ids to continue)", flush=True)
     elif remaining:
         print(f"stopping with {len(remaining)} sample(s) still pending -> {args.out}", flush=True)
     else:

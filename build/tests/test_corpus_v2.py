@@ -264,6 +264,18 @@ class TestLabels(unittest.TestCase):
         self.assertEqual(code, 0, out.getvalue())
 
 
+class TestCorpusStats(unittest.TestCase):
+    def test_empty_corpus_fails_cleanly(self):
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        old, sys.stdout = sys.stdout, io.StringIO()
+        try:
+            self.assertEqual(corpus_stats.main(path), 1)
+        finally:
+            sys.stdout = old
+            os.remove(path)
+
+
 class TestTrainerData(unittest.TestCase):
     def rows(self):
         out = []

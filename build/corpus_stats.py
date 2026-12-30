@@ -24,6 +24,9 @@ ADVISORY = re.compile(r"GHSA-[0-9a-z]{4}-[0-9a-z]{4}|CVE-\d{4}-\d{4,}")
 
 def main(fp: str) -> int:
     rows = ft_data.load_rows(fp)
+    if not rows:
+        print("FAIL: empty corpus -- no sample produced a row (see the run_phase2.py output)")
+        return 1
     fail = []
     if any("label_source" not in r for r in rows):
         print("FAIL: corpus-v1 rows (no label_source) -- regenerate with run_phase2.py")
