@@ -211,6 +211,10 @@ before any model is trained — and it also means the intra-file baseline is han
 label distribution as well as on content, which should be stated explicitly rather than left
 for a reviewer to find.
 
+> **Superseded (2026-12-30), see §10.** These labels are the slicer's own verdict, so "210 vs
+> 104" is a statistic about the slicer's reachability, not evidence about vulnerabilities, and
+> not support for the hypothesis. Corpus v2 shares one fix-derived label across all variants.
+
 ## 8. Do not subset on the `boundary` field of a row
 
 It is tempting to report the cross-module advantage on "the `boundary != intra` rows", since
@@ -250,3 +254,63 @@ print('zero-row by CWE',collections.Counter(idx[i]['cwe'] for i in (done-wr) if 
 PY
 grep -oE "java\.lang\.[A-Za-z]+(Error|Exception)" build/run_phase2_batch.log | sort | uniq -c
 ```
+
+## 10. Construct validity — corpus v1 labels were circular (fixed in corpus v2)
+
+**Finding (2026-12-15, measured on the v1 test corpus).** Every v1 row was labelled with
+`Slice.verdict` — "the backward slice reached a source and no sanitizer cut it" — not with the
+CVE ground truth. Pre-fix vs post-fix did not enter the label at all:
+
+| cross-module rows labelled VULNERABLE | pre-fix checkout | post-fix checkout |
+|---|---|---|
+| v1 corpus | 111 | **99** |
+
+Only 10 CVEs had any positive; in 9 of them the patched code carried exactly as many positives
+as the vulnerable code, and 126 of the 210 positives came from a single CVE. A model trained on
+this learns to imitate the slicer, so its F1 would measure agreement with the slicer, not
+vulnerability detection. Three further defects made it worse:
+
+- **Side leak.** Prompts contained the checkout path `/tmp/p2_<id>_vuln_<rand>/…` or
+  `…_fixed_…`. With correct labels the model could read the answer from the path.
+- **Information loss.** Slice lines came from `code_step.get_node_code`, which drops call
+  arguments (`$q = preg_replace`). Of the 54 pre-fix slices that touch a changed line, **17 (31%)
+  rendered byte-identically to a post-fix slice**: the fix was invisible to the model.
+- **Target truncation.** Training cut `(prompt + target)[:max_len]`, so every row longer than
+  `max_len` lost its target and contributed no supervised token.
+
+**Corpus v2 (current code).**
+
+- Labels come from the sample's `fix.diff` (`api-framework/apis/patch_label.py`). A seed is
+  **`patch`**-tied when a statement in its slice (cross-module ∪ intra-file nodes, excluding AST
+  container nodes) overlaps a changed line: VULNERABLE on the pre-fix checkout, SAFE on the
+  post-fix one. Changed lines are substantive deletions/additions; a pure insertion marks the two
+  neighbouring old lines; blank/comment/brace/`use`/`namespace`-only changes are ignored.
+- A patch that lies in the sink's enclosing function but not on the slice makes the seed
+  **`ambiguous`**: dropped from training and scoring. All other seeds are **`background`** (SAFE).
+- One label per seed, shared by all three variants; `seed`, `side`, `label_source`, `patch_hit`,
+  `patch_visible` and `slicer_verdict` are stored per row.
+- Slice lines show the real source statement (multi-line statements followed up to 6 lines),
+  grouped one line per statement. Checkout paths are stripped and the temp dir no longer carries
+  the side. Over-budget slices drop the lines farthest from the sink (sink and `[SRC]` lines are
+  kept); the trainer trims over-long prompts in the middle so the target always survives.
+- The no-slice baseline is now a window around the sink with the sink line marked `[SNK]`. In v1
+  the baseline was not told which sink it was judging (identical text for different seeds).
+
+**Threats that remain, to state in the thesis.**
+
+1. *Patch-touch is a heuristic.* A fix commit may also change lines unrelated to the
+   vulnerability (refactors, version bumps), and a pure-insertion fix is located only by its
+   neighbours. Both can mislabel seeds as `patch`; the 12-file cap from Phase 1 limits it.
+2. *Background ≠ proven safe.* `background` seeds are only "not tied to this CVE"; unknown bugs
+   may exist there. Report the **`patch` scope as the headline** (pre-fix VULNERABLE vs post-fix
+   SAFE, roughly balanced) and the `all` scope (natural, very low positive rate) separately.
+3. *Seed selection uses the full slice.* Whether a seed is tied to the patch is decided on the
+   cross-module ∪ intra-file slice, so for some `patch` seeds the changed line is visible only to
+   the cross-module arm (`patch_visible` = false for the baselines). That is the effect the thesis
+   claims, but it is built into the selection, so report `patch_visible` per variant and, as a
+   control, the scores restricted to seeds where every arm sees the changed line.
+4. *Small positive count.* On the v1 test corpus only 13 of 89 completed CVEs had a slice touching
+   the fix, measured on the witness-only text, which under-counts v2's full-slice rule. Expect tens of
+   positive CVEs per split, not hundreds: report per-CVE results and bootstrap CIs, not just F1.
+
+The v1 file `build/ft_dataset.jsonl.gz` is kept for provenance only; the trainer refuses it.

@@ -31,6 +31,9 @@ php_parser.py). Không phải lùi về PHPJoern.
 - B3 hybrid linearization: `api-framework/apis/linearize.py` · `build/LINEARIZATION.md`
 - B4 QLoRA Qwen2.5-Coder + F1/PR-AUC: `build/qlora_train_eval.py`
 
+> **2026-12-30:** corpus v1 trên có nhãn vòng tròn (nhãn = kết luận của slicer) → không dùng để
+> train/đánh giá. Đã thay bằng corpus v2 (nhãn từ `fix.diff`), phải sinh lại cả 3 split. Xem `NEXT_STEPS.md`, THREATS §10.
+
 **CÒN THIẾU để đạt mốc "thắng baseline":**
 1. **Sinh corpus train + val** (`run_phase2.py --split train/--split val`) — hiện `qlora_train_eval.py`
    train trên `split=="train"` mà corpus test-only ⇒ **train = 0 dòng, chưa train được**.

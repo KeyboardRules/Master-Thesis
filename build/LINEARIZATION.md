@@ -97,18 +97,22 @@ identical, only `[SLICE]`/`[EDGES]` differ:
 | **intra-file** | slice with steps b/c/d disabled (no CALLS-across-file, no INCLUDE, no INHERIT) | baseline 2 |
 | **cross-module** | full slice incl. `[INCLUDE→]/[INHERIT→]` hops + EDGES | our method |
 
-Labels: **positive** = slice whose witness path reaches a source unsanitized (from the
-dataset's `vuln/` pre-fix code); **negative** = the **`fixed/` post-fix** rendering of the
-same seed (sanitizer now on the path → `verdict=SAFE`), **plus** naturally-safe sinks found
-during slicing (hard negatives). Keep positive:negative ≈ 1:1–1:3 and **inherit the
-train/val/test assignment from `splits.json`** (repo-grouped — no leakage).
+Labels (corpus v2, see `THREATS_TO_VALIDITY.md` §10): taken from the sample's `fix.diff`, never
+from the slicer verdict. A seed whose slice touches a line the fix changed is `label_source=patch`:
+**positive** on the pre-fix (`vuln/`) checkout, **negative** on the post-fix (`fixed/`) one. A patch
+only in the sink's enclosing function makes the seed `ambiguous` (dropped); all other seeds are
+`background` negatives. One label per seed, shared by all three variants. The trainer keeps every
+positive and patch negative and samples background to ≈1:4 in train/val (`--neg_ratio`); the
+test split keeps its natural rate. Split assignment comes from `splits.json` (repo-grouped).
 
 ## 7. Fine-tune data schema (`ft_dataset.jsonl`, one row per rendered item)
 
 ```json
 {"id":"GHSA-277f-37gw-9gmq","cwe":"CWE-78","boundary":"include",
  "variant":"cross-module","label":"VULNERABLE","split":"train",
- "prompt":"<system+user text>","target":"verdict=VULNERABLE cwe=CWE-78 boundary=include"}
+ "prompt":"<system+user text>","target":"verdict=VULNERABLE cwe=CWE-78 boundary=include",
+ "side":"pre","seed":"pre:48213","sink":"lib/run.php:12","label_source":"patch",
+ "patch_hit":"line","patch_visible":true,"slicer_verdict":"VULNERABLE","corpus_version":2}
 ```
 Join keys `id` → `samples.jsonl` (code paths) and `id`'s repo → `splits.json` (split). Emit
 all 3 variants per seed so ablations train/evaluate on identical seeds.

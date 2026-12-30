@@ -40,3 +40,7 @@ phpjoy/import.report
 build/run_phase2_batch.log
 tutorial/output-9.json
 tutorial/smoke_ft.jsonl
+
+# corpus v2 (committed gzipped as build/ft_dataset_v2.jsonl.gz)
+build/ft_dataset_v2.jsonl
+build/phase2_max_kb

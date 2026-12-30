@@ -1,3 +1,8 @@
+> **OBSOLETE (2026-12-30): corpus v1, kept for provenance only.** Its labels are the slicer's own
+> verdict, not the CVE ground truth, and its prompts leak the checkout side (`_vuln_`/`_fixed_`).
+> See `THREATS_TO_VALIDITY.md` §10. `qlora_train_eval.py` refuses this file. The current corpus is
+> `ft_dataset_v2.jsonl(.gz)`, produced by `run_phase2.py` and checked by `corpus_stats.py`.
+
 # `ft_dataset.jsonl.gz` — the Phase-2 fine-tuning corpus
 
 Committed gzipped (1.8 MB; 36 MB raw). Unpack before use:

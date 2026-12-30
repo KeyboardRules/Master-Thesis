@@ -7,7 +7,7 @@ VM Linux của bạn (chỉ CPU) làm được **gần như toàn bộ**; chỉ 
 | Sinh corpus (`run_phase2.py`), ablation slicing, `perturb.py`, `eval_external.py` | ❌ Không | VM CPU của bạn |
 | **Train QLoRA + chấm F1/PR-AUC (`qlora_train_eval.py`)** | ✅ Có | GPU đám mây |
 
-Bước GPU **tự chứa**: nó chỉ cần **`build/ft_dataset.jsonl`** + `build/qlora_train_eval.py`. Nên
+Bước GPU **tự chứa**: nó chỉ cần **`build/ft_dataset_v2.jsonl`** + `build/qlora_train_eval.py`. Nên
 quy trình là: sinh corpus trên VM → đẩy file lên GitHub (nén) → kéo về máy GPU đám mây → chạy 1 lệnh
 → mang bảng F1/PR-AUC (vài dòng text) về.
 
@@ -35,20 +35,20 @@ trên T4 (4-bit) nhưng chật và chậm. Có thể chạy cả hai cỡ để 
 ### 1) Trên VM: sinh corpus đủ 3 split rồi đẩy lên GitHub
 ```bash
 cd phpjoy_release && . .venv/bin/activate
-gunzip -c build/ft_dataset.jsonl.gz > build/ft_dataset.jsonl
+gunzip -c build/ft_dataset_v2.jsonl.gz > build/ft_dataset_v2.jsonl
 python build/run_phase2.py --split train --max-php-kb <N>
 python build/run_phase2.py --split val   --max-php-kb <N>
-gzip -kf build/ft_dataset.jsonl                 # -> build/ft_dataset.jsonl.gz (nén để commit)
-git add build/ft_dataset.jsonl.gz build/phase2_*.json && git commit -m "train/val corpus" && git push
+gzip -kf build/ft_dataset_v2.jsonl                 # -> build/ft_dataset_v2.jsonl.gz (nén để commit)
+git add build/ft_dataset_v2.jsonl.gz build/phase2_*.json && git commit -m "train/val corpus" && git push
 ```
 
 ### 2) Trên Kaggle/Colab (GPU): kéo repo + chạy
 ```bash
 git clone https://github.com/KeyboardRules/Master-Thesis.git && cd Master-Thesis
-pip -q install "transformers>=4.44" peft bitsandbytes datasets accelerate scikit-learn
-gunzip -c build/ft_dataset.jsonl.gz > build/ft_dataset.jsonl
+pip -q install "transformers>=4.44,<5" peft bitsandbytes datasets accelerate scikit-learn
+gunzip -c build/ft_dataset_v2.jsonl.gz > build/ft_dataset_v2.jsonl
 python build/qlora_train_eval.py \
-       --data build/ft_dataset.jsonl \
+       --data build/ft_dataset_v2.jsonl \
        --model Qwen/Qwen2.5-Coder-1.5B-Instruct \
        --output out
 ```
@@ -60,7 +60,7 @@ CWE**. Chỉ cần copy bảng đó về.
 
 ### 3) Chỉ chấm điểm lại (không train lại)
 ```bash
-python build/qlora_train_eval.py --data build/ft_dataset.jsonl --adapter out/adapter --eval_only \
+python build/qlora_train_eval.py --data build/ft_dataset_v2.jsonl --adapter out/adapter --eval_only \
        --model Qwen/Qwen2.5-Coder-1.5B-Instruct
 ```
 

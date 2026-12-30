@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """
-Phase-2 batch driver: dataset -> ft_dataset.jsonl (Linux/WSL, needs the E-CPG toolchain).
+Phase-2 batch driver: dataset -> ft_dataset_v2.jsonl (Linux/WSL, needs the E-CPG toolchain).
 
-For every dataset sample it does, for BOTH the vulnerable (fix^1) and fixed (fix) checkout,
-exactly what build/SMOKE_TEST.md §8 does by hand:
+For every dataset sample it does, for BOTH the vulnerable (fix^1, side="pre") and fixed
+(fix, side="post") checkout, exactly what build/SMOKE_TEST.md §8 does by hand:
     git checkout  ->  build E-CPG (Parser.php + phpast2cpg.jar)  ->  import+start Neo4j
     ->  run_slicing + build_ft_dataset  ->  stop Neo4j  ->  clean.
-Positives come from fix^1, negatives from fix. Resumable via a checkpoint file.
+Labels come from the sample's fix.diff (apis/patch_label.py), not from the slicer verdict --
+see build/THREATS_TO_VALIDITY.md §10. Resumable via a checkpoint file.
 
     cd phpjoy_release && . .venv/bin/activate
-    python build/run_phase2.py --limit 1          # validate on one sample FIRST
-    python build/run_phase2.py --split test        # then a subset / everything
-    python build/run_phase2.py --dry-run           # print the plan only
+    python build/run_phase2.py --measure-only --split test     # PHP size of each repo, no E-CPG
+    python build/run_phase2.py --split test --max-php-kb N --limit 1   # validate on one sample
+    python build/run_phase2.py --split all --max-php-kb N             # then everything
+    python build/corpus_stats.py build/ft_dataset_v2.jsonl            # check the corpus
 
-IMPORTANT: run --limit 1 first and fix any `# ADJUST` call to match your toolchain (the exact
-Parser.php output filenames, the neo4j-admin-import.sh interface, and the `# VERIFY` marks in
-apis/backward_slice.py). Only then batch. This script is authored offline and NOT executed here.
+Corpus v2 writes to NEW files (ft_dataset_v2.jsonl, phase2_state_v2.json, ...), so the v1
+run's checkpoint does not make it skip samples. phase2_attempts.json is shared on purpose:
+samples that crashed the toolchain 3 times in v1 stay retired (delete the file to retry them).
 """
-import argparse, json, os, shutil, signal, subprocess, sys, time, tempfile
+import argparse, io, json, os, shutil, signal, subprocess, sys, time, tempfile
 from pathlib import Path
 
 PIPELINE_TIMEOUT_S = 600    # wall-clock budget for run_pipeline() per checkout (vuln/fixed)
@@ -97,7 +99,7 @@ def _alarm_handler(signum, frame):
     raise PipelineTimeout(f"run_pipeline exceeded {PIPELINE_TIMEOUT_S}s")
 
 
-def run_pipeline(cwe, sample_id, split, out_fp):
+def run_pipeline(cwe, sample_id, split, out_fp, side, patch, root):
     from apis.analysis_framework import AnalysisFramework
     from apis.cache.thread_pool import BasicCacheGraph
     from apis.linearize import build_ft_dataset
@@ -112,16 +114,17 @@ def run_pipeline(cwe, sample_id, split, out_fp):
     old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
     signal.alarm(PIPELINE_TIMEOUT_S)
     try:
-        return build_ft_dataset(af, vt, cwe, sample_id, split, out_fp)
+        return build_ft_dataset(af, vt, cwe, sample_id, split, out_fp,
+                                side=side, patch=patch, root=str(root))
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old_handler)
 
 
 class OutOfScope(Exception):
-    """Sample deliberately excluded a-priori by the small/medium-project size gate -- NOT a
-    failure. Recorded separately so 'declared out of scope (large project)' is distinct from
-    'crashed on this hardware'. See build/THREATS_TO_VALIDITY.md §3 (scope decision)."""
+    """Sample deliberately excluded a-priori -- NOT a failure. Either the small/medium-project
+    size gate (THREATS §3) or a fix.diff with no usable changed line (no ground truth, §10).
+    Recorded separately so 'declared out of scope' is distinct from 'crashed on this hardware'."""
     pass
 
 
@@ -130,6 +133,8 @@ def _php_source_kb(root: Path) -> int:
     build cost, measured before the expensive parse so large repos are skipped, not OOM-ed."""
     total = 0
     for p in root.rglob("*.php"):
+        if ".git" in p.parts:
+            continue
         try:
             total += p.stat().st_size
         except OSError:
@@ -137,48 +142,124 @@ def _php_source_kb(root: Path) -> int:
     return total // 1024
 
 
-def process(sample, split, out_fp, max_php_kb=0):
+def _fix_diff(sample) -> Path:
+    p = DS / sample["cwe"] / sample["id"] / "fix.diff"
+    if p.exists():
+        return p
+    hits = list(DS.glob(f"*/{sample['id']}/fix.diff"))
+    return hits[0] if hits else p
+
+
+def _load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _dump_json(obj, path):
+    tmp = str(path) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=0, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def process(sample, split, out_fp, max_php_kb, kb_log, kb_path):
+    from apis.patch_label import load_patch
     repo, sha, cwe, sid = sample["repo"], sample["fix_commit"], sample["cwe"], sample["id"]
-    for want, tag in ((f"{sha}^1", "vuln"), (sha, "fixed")):
-        work = Path(tempfile.mkdtemp(prefix=f"p2_{sid}_{tag}_"))
+    patch = load_patch(_fix_diff(sample))
+    if patch is None or patch.is_empty():
+        raise OutOfScope("fix.diff missing or has no substantive changed line (no ground truth)")
+    if max_php_kb and kb_log.get(sid, 0) > max_php_kb:   # measured earlier: skip the checkout
+        raise OutOfScope(f"{kb_log[sid]} KB PHP > {max_php_kb} KB gate (large project)")
+    # Rows of BOTH checkouts are buffered and written together: a sample whose second checkout
+    # fails leaves no half (pre-only) rows behind, and a retry cannot duplicate them (THREATS §5).
+    buf = io.StringIO()
+    for want, side in ((f"{sha}^1", "pre"), (sha, "post")):
+        # neutral prefix: the checkout path must not reveal the side (v1 leaked _vuln_/_fixed_)
+        work = Path(tempfile.mkdtemp(prefix="p2_"))
         try:
-            print(f"[{sid}] {tag}: {repo}@{want}")
+            print(f"[{sid}] {side}: {repo}@{want}")
             prepare_checkout(repo, sha, want, work)
-            if max_php_kb and tag == "vuln":           # small/medium scope gate (a-priori)
-                kb = _php_source_kb(work)
-                if kb > max_php_kb:
-                    raise OutOfScope(f"{kb} KB PHP > {max_php_kb} KB gate (large project)")
+            if side == "pre":
+                kb_log[sid] = _php_source_kb(work)
+                _dump_json(kb_log, kb_path)
+                if max_php_kb and kb_log[sid] > max_php_kb:   # small/medium scope gate
+                    raise OutOfScope(f"{kb_log[sid]} KB PHP > {max_php_kb} KB gate (large project)")
             build_ecpg(work)
             import_and_start()
-            n = run_pipeline(cwe, sid, split, out_fp)
-            print(f"   -> {n} rows ({tag})")
+            n = run_pipeline(cwe, sid, split, buf, side, patch, work)
+            print(f"   -> {n} rows ({side})")
         finally:
             neo4j("stop")
             shutil.rmtree(work, ignore_errors=True)
             for f in ("nodes.csv", "rels.csv", "cpg_edges.csv"):
                 (PHPJOY / f).unlink(missing_ok=True)
+    out_fp.write(buf.getvalue())
+    out_fp.flush()
+
+
+def measure(index, id2split, kb_log, kb_path, v1_done, retired):
+    """Check out each sample's vulnerable commit and record its PHP size only (no E-CPG), so
+    --max-php-kb can be chosen from data: it should separate the repos the v1 run completed
+    from the ones it retired."""
+    for s in index:
+        sid = s["id"]
+        if sid not in kb_log:
+            work = Path(tempfile.mkdtemp(prefix="p2m_"))
+            try:
+                prepare_checkout(s["repo"], s["fix_commit"], f"{s['fix_commit']}^1", work)
+                kb_log[sid] = _php_source_kb(work)
+                _dump_json(kb_log, kb_path)
+            except Exception as e:                   # keep going; report it at the end
+                print(f"   !! {sid}: {e}", flush=True)
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+    rows = []
+    for s in index:
+        if s["id"] in kb_log:
+            st = "completed" if s["id"] in v1_done else "retired" if s["id"] in retired else "-"
+            rows.append((kb_log[s["id"]], st, s["id"], s["repo"], id2split.get(s["id"])))
+    rows.sort()
+    print(f"\n{'KB':>8s}  {'v1 status':9s}  {'id':22s}  repo")
+    for kb, st, sid, repo, sp in rows:
+        print(f"{kb:8d}  {st:9s}  {sid:22s}  {repo} ({sp})")
+    done_kb = [r[0] for r in rows if r[1] == "completed"]
+    ret_kb = [r[0] for r in rows if r[1] == "retired"]
+    if done_kb and ret_kb:
+        print(f"\nlargest completed: {max(done_kb)} KB | smallest retired: {min(ret_kb)} KB")
+        print("Pick --max-php-kb between the bulk of the completed and retired sizes; retirements "
+              "below it were crashes (e.g. PHP 8 syntax), not size, and stay as failures.")
+    print(f"sizes saved to {kb_path}")
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=str(ROOT / "build" / "ft_dataset.jsonl"))
-    ap.add_argument("--state", default=str(ROOT / "build" / "phase2_state.json"))
+    ap.add_argument("--out", default=str(ROOT / "build" / "ft_dataset_v2.jsonl"))
+    ap.add_argument("--state", default=str(ROOT / "build" / "phase2_state_v2.json"))
     ap.add_argument("--attempts", default=str(ROOT / "build" / "phase2_attempts.json"),
                     help="per-sample failure counter, used to retire permanent blockers")
     ap.add_argument("--max-attempts", type=int, default=3,
                     help="stop retrying a sample after this many failures (0 = never retire)")
-    ap.add_argument("--done-flag", default=str(ROOT / "build" / "phase2_complete.json"),
+    ap.add_argument("--done-flag", default=str(ROOT / "build" / "phase2_complete_v2.json"),
                     help="sentinel written when no reachable samples remain")
     ap.add_argument("--max-php-kb", type=int, default=0,
                     help="small/medium scope gate (thesis scope = small/medium PHP projects): "
                          "skip a sample whose checkout has more than this many KB of .php source, "
                          "measured BEFORE the E-CPG build so large repos are excluded by design "
-                         "rather than after they OOM. 0 = no gate. Tune per hardware.")
-    ap.add_argument("--scope-file", default=str(ROOT / "build" / "phase2_out_of_scope.json"),
-                    help="records sample ids excluded a-priori by --max-php-kb")
+                         "rather than after they OOM. 0 = no gate. Choose it with --measure-only.")
+    ap.add_argument("--scope-file", default=str(ROOT / "build" / "phase2_out_of_scope_v2.json"),
+                    help="records sample ids excluded a-priori, with the reason")
+    ap.add_argument("--kb-file", default=str(ROOT / "build" / "phase2_php_kb.json"),
+                    help="PHP source size (KB) per sample, measured at checkout")
+    ap.add_argument("--v1-state", default=str(ROOT / "build" / "phase2_state.json"),
+                    help="v1 checkpoint, only used by --measure-only to label sizes")
     ap.add_argument("--split", choices=["train", "val", "test", "all"], default="all")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--measure-only", action="store_true",
+                    help="only record each sample's PHP size (no E-CPG), then print a table")
     args = ap.parse_args()
 
     # utf-8-sig: index.json/splits.json were generated by PowerShell (.ps1 scripts) and
@@ -189,25 +270,31 @@ def main():
     if args.split != "all":
         index = [s for s in index if id2split.get(s["id"]) == args.split]
 
-    done = set(json.load(open(args.state))) if os.path.exists(args.state) else set()
-
+    done = set(_load_json(args.state, []))
     # Persistent per-sample attempt counter. Some samples can never succeed on this hardware
     # (e.g. magento/magento2 OOMs phpast2cpg.jar every time) but every restart would re-clone
     # and re-parse them from scratch -- one blocker burned ~20min per restart, 40 times over.
     # Retire a sample after MAX_ATTEMPTS so the batch spends its time on reachable work.
-    attempts = json.load(open(args.attempts)) if os.path.exists(args.attempts) else {}
+    attempts = _load_json(args.attempts, {})
     retired = ({i for i, n in attempts.items() if n >= args.max_attempts}
                if args.max_attempts > 0 else set())
+    kb_log = _load_json(args.kb_file, {})
 
-    out_of_scope = (set(json.load(open(args.scope_file)))
-                    if os.path.exists(args.scope_file) else set())
+    if args.measure_only:
+        todo = index[:args.limit] if args.limit else index
+        measure(todo, id2split, kb_log, args.kb_file, set(_load_json(args.v1_state, [])), retired)
+        return
+
+    scope = _load_json(args.scope_file, {})
+    if isinstance(scope, list):                      # older format: a bare list of ids
+        scope = {i: "size gate" for i in scope}
     todo = [s for s in index if s["id"] not in done and s["id"] not in retired
-            and s["id"] not in out_of_scope]
+            and s["id"] not in scope]
     if args.limit:
         todo = todo[:args.limit]
     print(f"{len(todo)} sample(s) to process (split={args.split}, already done={len(done)}, "
           f"retired after {args.max_attempts} failed attempts={len(retired)}, "
-          f"out-of-scope (>{args.max_php_kb}KB)={len(out_of_scope)})")
+          f"out of scope={len(scope)}, size gate={args.max_php_kb or 'off'} KB)")
 
     if args.dry_run:
         for s in todo[:20]:
@@ -218,17 +305,17 @@ def main():
     with open(args.out, "a", encoding="utf-8") as out_fp:
         for s in todo:
             try:
-                process(s, id2split.get(s["id"], "train"), out_fp, args.max_php_kb)
-                out_fp.flush()
+                process(s, id2split.get(s["id"], "train"), out_fp, args.max_php_kb,
+                        kb_log, args.kb_file)
                 done.add(s["id"])
-                json.dump(sorted(done), open(args.state, "w"))
+                _dump_json(sorted(done), args.state)
             except OutOfScope as e:                       # declared out of scope, not a failure
-                out_of_scope.add(s["id"])
-                json.dump(sorted(out_of_scope), open(args.scope_file, "w"))
+                scope[s["id"]] = str(e)
+                _dump_json(scope, args.scope_file)
                 print(f"   -- {s['id']} out of scope: {e}", flush=True)
             except (Exception, PipelineTimeout) as e:     # keep going; one bad repo shouldn't stop the batch
                 attempts[s["id"]] = attempts.get(s["id"], 0) + 1
-                json.dump(attempts, open(args.attempts, "w"), indent=0, sort_keys=True)
+                _dump_json(attempts, args.attempts)
                 retire = " (RETIRED, will not retry)" if attempts[s["id"]] >= args.max_attempts else ""
                 print(f"   !! {s['id']} failed (attempt {attempts[s['id']]}){retire}: {e}",
                       flush=True)
@@ -236,16 +323,19 @@ def main():
     # Nothing reachable left? Drop a sentinel so the cron watchdog stops respawning us.
     # (It must not infer this from the log: that file is append-only across every run, so a
     # "done." line from an earlier pass would disable the watchdog forever.)
+    # Out-of-scope samples count as settled; v1 forgot them, so a gated run never "finished".
     remaining = [s for s in index
-                 if s["id"] not in done
+                 if s["id"] not in done and s["id"] not in scope
                  and not (args.max_attempts > 0 and attempts.get(s["id"], 0) >= args.max_attempts)]
-    if remaining:
+    if args.limit:
+        print(f"--limit run finished -> {args.out} (run without --limit to continue)", flush=True)
+    elif remaining:
         print(f"stopping with {len(remaining)} sample(s) still pending -> {args.out}", flush=True)
     else:
-        Path(args.done_flag).write_text(
-            json.dumps({"done": len(done), "retired": len(retired | {
-                i for i, n in attempts.items()
-                if args.max_attempts > 0 and n >= args.max_attempts})}, indent=2))
+        Path(args.done_flag).write_text(json.dumps({
+            "done": len(done), "out_of_scope": len(scope),
+            "retired": len({i for i, n in attempts.items()
+                            if args.max_attempts > 0 and n >= args.max_attempts})}, indent=2))
         print(f"ALL DONE. ft_dataset -> {args.out}", flush=True)
 
 
