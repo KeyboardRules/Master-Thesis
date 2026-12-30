@@ -44,3 +44,4 @@ tutorial/smoke_ft.jsonl
 # corpus v2 (committed gzipped as build/ft_dataset_v2.jsonl.gz)
 build/ft_dataset_v2.jsonl
 build/phase2_max_kb
+build/.run_phase2.lock

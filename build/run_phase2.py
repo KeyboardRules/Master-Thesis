@@ -200,6 +200,20 @@ def process(sample, split, out_fp, max_php_kb, kb_log, kb_path):
     out_fp.flush()
 
 
+def _single_instance():
+    """Refuse to start while another batch runs. All runs share phpjoy/nodes.csv and one Neo4j
+    directory, so two at once can slice the wrong repository's graph without any error. The
+    kernel drops the lock when the process ends, even after a kill, so it never goes stale."""
+    import fcntl                                     # Linux only, like the toolchain itself
+    fp = open(ROOT / "build" / ".run_phase2.lock", "w")
+    try:
+        fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit("another run_phase2.py is already running; wait for it, or stop it with: "
+                         "pkill -f run_phase2.py")
+    return fp                                        # the caller keeps it open
+
+
 def measure(index, id2split, kb_log, kb_path, v1_done, retired):
     """Check out each sample's vulnerable commit and record its PHP size only (no E-CPG), so
     --max-php-kb can be chosen from data: it should separate the repos the v1 run completed
@@ -277,6 +291,9 @@ def main():
         if missing:
             raise SystemExit(f"not in split={args.split}: {sorted(missing)}")
         index = [s for s in index if s["id"] in want]
+
+    # before reading the state files, so a second run cannot act on a stale copy of them
+    lock = None if args.dry_run or args.measure_only else _single_instance()  # noqa: F841
 
     done = set(_load_json(args.state, []))
     # Persistent per-sample attempt counter. Some samples can never succeed on this hardware
