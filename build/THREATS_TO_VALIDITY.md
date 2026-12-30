@@ -283,8 +283,8 @@ vulnerability detection. Three further defects made it worse:
 - Labels come from the sample's `fix.diff` (`api-framework/apis/patch_label.py`). A seed is
   **`patch`**-tied when a statement in its slice (cross-module ∪ intra-file nodes, excluding AST
   container nodes) overlaps a changed line: VULNERABLE on the pre-fix checkout, SAFE on the
-  post-fix one. Changed lines are substantive deletions/additions; a pure insertion marks the two
-  neighbouring old lines; blank/comment/brace/`use`/`namespace`-only changes are ignored.
+  post-fix one. Changed lines are substantive deletions/additions; a pure insertion or deletion
+  also marks the two neighbouring lines, on both sides; blank/comment/brace/`use`/`namespace`-only changes are ignored.
 - A patch that lies in the sink's enclosing function but not on the slice makes the seed
   **`ambiguous`**: dropped from training and scoring. All other seeds are **`background`** (SAFE).
 - One label per seed, shared by all three variants; `seed`, `side`, `label_source`, `patch_hit`,
@@ -295,6 +295,12 @@ vulnerability detection. Three further defects made it worse:
   kept); the trainer trims over-long prompts in the middle so the target always survives.
 - The no-slice baseline is now a window around the sink with the sink line marked `[SNK]`. In v1
   the baseline was not told which sink it was judging (identical text for different seeds).
+
+- **Early-exit guards are part of the slice** (`[GRD]`, `api-framework/apis/php_guards.py`). The
+  first live v2 sample (GHSA-7mg5-rw39-q67f, 2026-12-30) gave 8 `patch` seeds pre-fix and **0**
+  post-fix: its fix inserts `if (!hasAttribute(…)) { throw … }`, which no data-flow slice contains.
+  358 of the 977 fixes (37%) add an `if` and an early exit; the detector finds a guard touched by
+  the fix in 345 CVEs. Without guards the model would see the same statements before and after.
 
 **Threats that remain, to state in the thesis.**
 
@@ -312,5 +318,11 @@ vulnerability detection. Three further defects made it worse:
 4. *Small positive count.* On the v1 test corpus only 13 of 89 completed CVEs had a slice touching
    the fix, measured on the witness-only text, which under-counts v2's full-slice rule. Expect tens of
    positive CVEs per split, not hundreds: report per-CVE results and bootstrap CIs, not just F1.
+
+5. *Guards are found syntactically.* A `[GRD]` line shows that a check on a slice variable exists,
+   not that it is sufficient. `if: … endif;`, `cond or die()`, guards inside a called function and
+   bodies longer than 8 lines are missed. The rule was added after seeing one test-split sample, so
+   say so; it is patch-blind and was motivated by fix shapes over all 977 samples, and it should be
+   reported with an `include_guards=False` ablation.
 
 The v1 file `build/ft_dataset.jsonl.gz` is kept for provenance only; the trainer refuses it.

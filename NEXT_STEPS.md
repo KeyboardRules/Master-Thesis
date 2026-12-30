@@ -8,7 +8,7 @@
   của chính slicer, không phải ground truth CVE (code đã vá vẫn 99 VULNERABLE vs 111 trước vá),
   prompt lộ đường dẫn `_vuln_/_fixed_`, mất tham số hàm, cắt mất target. Chi tiết: **THREATS §10**.
   Giữ lại chỉ để làm provenance; trainer từ chối file này.
-- ✅ **Corpus v2 đã code xong + có unit test** (16/16 pass, `build/tests/test_corpus_v2.py`):
+- ✅ **Corpus v2 đã code xong + có unit test** (21/21 pass, `build/tests/test_corpus_v2.py`):
   nhãn từ `fix.diff` (`api-framework/apis/patch_label.py`), hiển thị code gốc, không lộ đường dẫn,
   cắt prompt giữ sink/target, giảm mẫu SAFE khi train. Ghi ra file MỚI `build/ft_dataset_v2.jsonl`.
 - ✅ Script GPU đã chạy thử end-to-end trên Colab T4 (train/eval/lưu adapter; fp16 ~0,8 s/dòng,
@@ -26,10 +26,14 @@ python -m unittest discover -s build/tests
 python build/run_phase2.py --measure-only --split test
 #    -> kết quả 2026-12-30: completed lớn nhất 10054 KB, retired nhỏ nhất 502 KB (2 nhóm chồng nhau:
 #       có mẫu bị loại vì lỗi khác, không phải vì to). Chọn N = 10240 (10 MB): giữ mọi repo v1 đã chạy được.
+# 1b) xoá kết quả chạy thử cũ (sinh trước khi có dòng [GRD]) để không trộn hai kiểu prompt
+rm -f build/ft_dataset_v2.jsonl build/phase2_state_v2.json
 # 2) thử ĐÚNG 1 mẫu rồi kiểm tra corpus
 #    (repo nhỏ, ở v1 có 8 lát cắt đi qua dòng được vá -> kiểm tra được nhãn mới)
 python build/run_phase2.py --split test --max-php-kb N --ids GHSA-7mg5-rw39-q67f
 python build/corpus_stats.py build/ft_dataset_v2.jsonl        # phải in "OK: ..."
+#    -> dòng "test  patch pre=.. post=.." phải > 0 ở CẢ HAI phía (lần đầu post=0 vì slice không
+#       chứa đoạn kiểm tra mà bản vá chèn thêm; đã sửa bằng guard [GRD], THREATS §10)
 # 3) chạy hết (resume được; mẫu quá lớn ghi vào phase2_out_of_scope_v2.json)
 python build/run_phase2.py --split all --max-php-kb N
 python build/corpus_stats.py build/ft_dataset_v2.jsonl

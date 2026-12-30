@@ -32,7 +32,7 @@ from sklearn.metrics import average_precision_score, f1_score
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ft_data  # noqa: E402  (pure-python data rules, unit-tested in build/tests)
 
-SPECIAL_TOKENS = ["[SLICE]", "[/SLICE]", "[EDGES]", "[/EDGES]", "[SRC]", "[SAN]", "[SNK]", "⟦t⟧"]
+SPECIAL_TOKENS = ["[SLICE]", "[/SLICE]", "[EDGES]", "[/EDGES]", "[SRC]", "[SAN]", "[SNK]", "[GRD]", "⟦t⟧"]
 LABELS = ("VULNERABLE", "SAFE")
 
 

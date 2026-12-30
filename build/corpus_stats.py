@@ -70,13 +70,27 @@ def main(fp: str) -> int:
                 vis = sum(1 for r in part if r.get("patch_visible"))
                 print(f"  {v:12s} {vis}/{len(part)} ({100 * vis / len(part):.0f}%)")
 
-    # identical text, different label: irreducible error, worth knowing per variant
-    print("\nidentical prompts carrying both labels (per variant):")
+    # A CVE with only one side cannot test "does the model notice the fix?"
+    sides = defaultdict(set)
+    for r in seeds.values():
+        if r["label_source"] == "patch":
+            sides[(r["split"], r["id"])].add(r.get("side"))
+    if sides:
+        print("\nCVEs with patch-tied seeds on both sides / pre only / post only:")
+        for sp in ("train", "val", "test"):
+            v = [s for (x, _), s in sides.items() if x == sp]
+            if v:
+                print(f"  {sp:5s} {sum(len(s) == 2 for s in v)} / {sum(s == {'pre'} for s in v)}"
+                      f" / {sum(s == {'post'} for s in v)}")
+
+    # identical text, different label: irreducible error, worth knowing per variant. Line
+    # numbers are ignored: a fix shifts them, but the shift says nothing about safety.
+    print("\nidentical prompts carrying both labels (per variant, ignoring line numbers):")
     for v in ft_data.VARIANTS:
         lab = defaultdict(set)
         for r in rows:
             if r["variant"] == v and r["label_source"] != "ambiguous":
-                lab[r["prompt"]].add(r["label"])
+                lab[re.sub(r"\[Ln \d+\]", "", r["prompt"])].add(r["label"])
         both = sum(1 for s in lab.values() if len(s) > 1)
         print(f"  {v:12s} {both} of {len(lab)} distinct prompts")
 

@@ -20,7 +20,9 @@ Changes in v2 (see build/THREATS_TO_VALIDITY.md §10):
   * no checkout path reaches the prompt (v1 leaked `/tmp/p2_<id>_vuln_…` / `_fixed_…`);
   * over-budget records drop the lines farthest from the sink (v1 cut the tail, which could
     remove the sink and the whole [EDGES] block); the no-slice text is a window around the
-    sink and marks the sink line, so the baseline knows which sink it is asked about.
+    sink and marks the sink line, so the baseline knows which sink it is asked about;
+  * early-exit guards on the slice's variables are part of the slice, tagged [GRD]
+    (apis.php_guards). Data dependence alone never reaches them, and 37% of the fixes add one.
 """
 import json
 import os
@@ -28,6 +30,7 @@ import re
 from collections import defaultdict, deque
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from apis.php_guards import Guard, find_guards, guards_for, variables
 from apis.const import (NODE_INDEX, NODE_CODE, NODE_LINENO, NODE_TYPE, NODE_FUNCID,
                         NODE_CLASSID, NODE_ENDLINENO, NODE_FILEID)
 from apis.vuln_model import (
@@ -52,6 +55,8 @@ _CLASS_NAME_RE = re.compile(r"\b(?:class|trait|interface|enum)\s+([A-Za-z_]\w*)"
 # never counted as "touching the patch" (a fix adding an import at line 2 would otherwise
 # label every slice that passes through that file's AST_TOPLEVEL node at line 1).
 _STRUCTURAL_TYPES = {"AST_TOPLEVEL", "AST_CLASS", "AST_STMT_LIST"}
+# PHPJoy copies this stub into every project; its "sinks" are not project code.
+_STUB_FILE = "PHPJOERN_PREDEFINE.php"
 
 
 # ------------------------------------------------------------------ node helpers ---------
@@ -99,6 +104,7 @@ class RenderContext:
         self._file: Dict[object, Optional[str]] = {}
         self._lines: Dict[str, Optional[List[str]]] = {}
         self._func: Dict[object, dict] = {}
+        self._guards: Dict[str, List[Guard]] = {}
 
     # -- paths ------------------------------------------------------------------------
     def abs_file(self, node) -> Optional[str]:
@@ -159,6 +165,30 @@ class RenderContext:
         if len(text) > MAX_LINE_CHARS:
             text = text[:MAX_LINE_CHARS] + " …"
         return text, end
+
+    def block(self, path: str, start: int, end: int) -> str:
+        """Lines start..end joined into one capped string."""
+        ls = self.lines(path) or []
+        text = " ".join(x for x in (l.strip() for l in ls[start - 1:end]) if x)
+        return text if len(text) <= MAX_LINE_CHARS else text[:MAX_LINE_CHARS] + " …"
+
+    # -- guards -------------------------------------------------------------------------
+    def guards_on(self, stmts) -> List[Tuple[str, Guard, int]]:
+        """[(path, guard, index of the first statement it protects)] for the given statements
+        [(path, line, text, first line of the enclosing function)]. Patch-blind."""
+        used: Dict[tuple, Set[str]] = defaultdict(set)
+        for path, _, text, fstart in stmts:
+            used[(path, fstart)] |= variables(text)
+        found: Dict[tuple, Tuple[str, Guard, int]] = {}
+        for i, (path, ln, _, fstart) in enumerate(stmts):
+            if not path or not ln:
+                continue
+            if path not in self._guards:
+                ls = self.lines(path)
+                self._guards[path] = find_guards("\n".join(ls)) if ls else []
+            for g in guards_for(self._guards[path], ln, used[(path, fstart)], max(1, fstart)):
+                found.setdefault((path, g.start), (path, g, i))
+        return list(found.values())
 
     # -- enclosing function -------------------------------------------------------------
     def func_info(self, node) -> dict:
@@ -278,7 +308,8 @@ def _group_lines(ctx: RenderContext, sl, order: List[int]) -> List[dict]:
                 text, end = ("" if _placeholder(code) else code), ln
             g = len(groups)
             groups.append({"path": path, "start": ln, "end": end or ln, "text": text,
-                           "nodes": [], "unit": ctx.unit(node)})
+                           "nodes": [], "unit": ctx.unit(node), "guard": False,
+                           "func": ctx.func_info(node)["start"]})
             if ln:
                 for x in range(ln, (end or ln) + 1):
                     cover.setdefault((path, x), g)
@@ -288,8 +319,30 @@ def _group_lines(ctx: RenderContext, sl, order: List[int]) -> List[dict]:
     return groups
 
 
+def _add_guards(ctx: RenderContext, groups: List[dict]) -> List[dict]:
+    """Insert each guard before the first statement it protects. A guard whose `if` line is
+    already on the slice (control context) is completed in place, so its exit is visible."""
+    at = {(g["path"], g["start"]): i for i, g in enumerate(groups)}
+    before: Dict[int, List[dict]] = defaultdict(list)
+    for path, gd, i in ctx.guards_on([(g["path"], g["start"], g["text"], g["func"]) for g in groups]):
+        text = ctx.block(path, gd.start, gd.end)
+        j = at.get((path, gd.start))
+        if j is not None:
+            groups[j].update(text=text, end=max(groups[j]["end"], gd.end), guard=True)
+        else:
+            before[i].append({"path": path, "start": gd.start, "end": gd.end, "text": text,
+                              "nodes": [], "unit": groups[i]["unit"], "guard": True,
+                              "func": groups[i]["func"], "protects": groups[i]["nodes"]})
+    out = []
+    for i, g in enumerate(groups):
+        out.extend(sorted(before[i], key=lambda x: x["start"]))
+        out.append(g)
+    return out
+
+
 def _render_slice(ctx: RenderContext, sl, cwe: str, vuln_type, max_chars: int,
-                  include_edges: bool) -> Tuple[str, List[Tuple[str, int, int]]]:
+                  include_edges: bool,
+                  include_guards: bool = True) -> Tuple[str, List[Tuple[str, int, int]]]:
     """Render one slice. Returns (text, visible spans [(rel_file, first_line, last_line)])."""
     sink_id = sl.sink[NODE_INDEX]
     sink_funcs, san_funcs = _role_sets(vuln_type)
@@ -299,18 +352,24 @@ def _render_slice(ctx: RenderContext, sl, cwe: str, vuln_type, max_chars: int,
     if sink_id not in order:
         order.append(sink_id)
     groups = _group_lines(ctx, sl, order)
+    if include_guards:
+        groups = _add_guards(ctx, groups)
     dist = _sink_distances(sl)
     node2g = {nid: gi for gi, g in enumerate(groups) for nid in g["nodes"]}
     trace = _tainted_symbol([e for nid in order for e in sl.edges if e["dst"] == nid])
 
     for g in groups:
-        g["dist"] = min((dist.get(n, 10 ** 6) for n in g["nodes"]), default=10 ** 6)
-        g["tags"] = _tags(g["text"], sink_id in g["nodes"], sink_funcs, san_funcs)
+        # a guard sits one step behind the statement it protects, so it is dropped before it
+        g["link"] = g["nodes"] or g.get("protects", [])
+        g["dist"] = min((dist.get(n, 10 ** 6) for n in g["link"]), default=10 ** 6) \
+            + (0 if g["nodes"] else 1)
+        g["tags"] = (["GRD"] if g["guard"] else []) \
+            + _tags(g["text"], sink_id in g["nodes"], sink_funcs, san_funcs)
         if not g["text"] and sink_id in g["nodes"]:
             g["text"] = "<sink>"
     # never dropped: the sink statement and source statements
     protected = {gi for gi, g in enumerate(groups) if "SNK" in g["tags"] and sink_id in g["nodes"]}
-    protected |= {gi for gi, g in enumerate(groups) if "SRC" in g["tags"]}
+    protected |= {gi for gi, g in enumerate(groups) if "SRC" in g["tags"] and g["nodes"]}
 
     # group-level edges, de-duplicated, nearest to the sink first
     gedges, seen = [], set()
@@ -328,14 +387,14 @@ def _render_slice(ctx: RenderContext, sl, cwe: str, vuln_type, max_chars: int,
 
     def render(keep: Set[int], n_edges: int) -> Tuple[str, List[Tuple[str, int, int]]]:
         lines, local, spans = [head, "[SLICE]"], {}, []
-        prev_unit, prev_g = None, None
+        prev_unit, prev = None, None
         for gi, g in enumerate(groups):
             if gi not in keep or not g["text"]:
                 continue
-            if prev_g is not None:
+            if prev is not None and prev is not g["link"]:
                 hop = next((e for e in sl.edges
-                            if (e["src"] in groups[prev_g]["nodes"] and e["dst"] in g["nodes"])
-                            or (e["dst"] in groups[prev_g]["nodes"] and e["src"] in g["nodes"])),
+                            if (e["src"] in prev and e["dst"] in g["link"])
+                            or (e["dst"] in prev and e["src"] in g["link"])),
                            None)
                 if hop and hop["rel"] == "INCLUDE":
                     lines.append(f"[INCLUDE→ {g['unit'][0]}]")
@@ -352,7 +411,7 @@ def _render_slice(ctx: RenderContext, sl, cwe: str, vuln_type, max_chars: int,
             tag = "".join(f"[{t}]" for t in g["tags"])
             lines.append(f" {local[gi]} [Ln {g['start'] or '?'}] {tag + ' ' if tag else ''}{text}")
             spans.append((g["unit"][0], g["start"], g["end"]))
-            prev_g = gi
+            prev = g["link"]
         dropped = sum(1 for gi, g in enumerate(groups) if g["text"] and gi not in keep)
         if dropped:
             lines.append(f"[TRUNCATED {dropped} lines]")
@@ -474,8 +533,9 @@ def linearize_function_text(sink_node, af, cwe: str, max_chars: int = DEFAULT_MA
 
 # ------------------------------------------------------------------ labels ---------------
 def patch_hit(ctx: RenderContext, patch, side: str, slices, sink_node) -> str:
-    """'line' if any slice node's statement touches a line the fix changed on this side,
-    'func' if only the sink's enclosing function does, else 'none'."""
+    """'line' if any slice statement, or a guard protecting one, touches a line the fix changed
+    on this side, 'func' if only the sink's enclosing function does, else 'none'."""
+    stmts = {}
     for sl in slices:
         for node in sl.nodes.values():
             if str(_attr(node, NODE_TYPE, "")) in _STRUCTURAL_TYPES:
@@ -487,6 +547,10 @@ def patch_hit(ctx: RenderContext, patch, side: str, slices, sink_node) -> str:
             st = ctx.statement(path, ln)
             if patch.touches(side, ctx.rel(path), ln, st[1] if st else ln):
                 return "line"
+            stmts[(path, ln)] = (path, ln, st[0] if st else "", ctx.func_info(node)["start"])
+    for path, g, _ in ctx.guards_on(list(stmts.values())):
+        if patch.touches(side, ctx.rel(path), g.start, g.end):
+            return "line"
     fi = ctx.func_info(sink_node)
     if fi["start"] and patch.touches(side, ctx.rel(ctx.abs_file(sink_node)), fi["start"],
                                      fi["end"] or fi["start"]):
@@ -526,13 +590,15 @@ def to_chat_example(record_text: str, sl, cwe: str, split: str, sample_id: str,
 def build_ft_dataset(af, vuln_type, cwe: str, sample_id: str, split: str,
                      out_fp, variants=("cross-module", "intra-file", "no-slice"),
                      include_edges: bool = True, side: Optional[str] = None, patch=None,
-                     root: Optional[str] = None, max_chars: int = DEFAULT_MAX_CHARS):
+                     root: Optional[str] = None, max_chars: int = DEFAULT_MAX_CHARS,
+                     include_guards: bool = True):
     """
     Run the slicer on the (already-loaded) E-CPG and append one JSONL row per variant per
     sink seed to `out_fp`. `side` is "pre" (fix^1 checkout) or "post" (fix checkout),
     `patch` the parsed fix.diff (apis.patch_label.Patch) and `root` the checkout directory.
     Without a patch the label falls back to the slicer verdict (label_source="slicer"),
-    which is only fit for smoke tests -- the trainer refuses such rows.
+    which is only fit for smoke tests -- the trainer refuses such rows. include_guards=False
+    hides the [GRD] lines from the prompts (ablation); labels do not depend on it.
     """
     from apis.backward_slice import run_slicing        # local import to avoid cycles
     ctx = RenderContext(af, root)
@@ -552,6 +618,8 @@ def build_ft_dataset(af, vuln_type, cwe: str, sample_id: str, split: str,
     for sid in seeds:
         fsl, isl = full_by.get(sid), intra_by.get(sid)
         base = fsl or isl
+        if os.path.basename(ctx.rel(ctx.abs_file(base.sink))) == _STUB_FILE:
+            continue
         if patch is not None and side in ("pre", "post"):
             hit = patch_hit(ctx, patch, side, [s for s in (fsl, isl) if s], base.sink)
             label, source = label_from_hit(hit, side)
@@ -565,10 +633,12 @@ def build_ft_dataset(af, vuln_type, cwe: str, sample_id: str, split: str,
         renders = []
         if "cross-module" in variants:
             renders.append(("cross-module", fsl,
-                            _render_slice(ctx, fsl, cwe, vuln_type, max_chars, include_edges)))
+                            _render_slice(ctx, fsl, cwe, vuln_type, max_chars, include_edges,
+                                          include_guards)))
         if "intra-file" in variants:
             renders.append(("intra-file", isl,
-                            _render_slice(ctx, isl, cwe, vuln_type, max_chars, include_edges)))
+                            _render_slice(ctx, isl, cwe, vuln_type, max_chars, include_edges,
+                                          include_guards)))
         if "no-slice" in variants:
             renders.append(("no-slice", base, _render_function(ctx, base.sink, cwe, max_chars)))
         for variant, sl, (text, spans) in renders:

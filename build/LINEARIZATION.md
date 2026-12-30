@@ -21,6 +21,7 @@ signal; the edges give the cross-module structure a plain listing would lose.
 [SLICE] [/SLICE] [EDGES] [/EDGES]        block delimiters
 [UNIT file=… func=… class=…]             a code unit (file/function/method) header
 [SRC] [SAN] [SNK]                        role of the line: taint source / sanitizer / sink
+[GRD]                                    early-exit guard on a slice variable (apis/php_guards.py)
 ⟦t⟧                                       marks the tainted symbol inline, e.g. ⟦t⟧$entity
 [INCLUDE→ path]                          MDG hop: control/scope crosses into an included file
 [INHERIT→ Class::member]                 CHG hop: resolution crosses EXTENDS / TRAIT
@@ -65,6 +66,12 @@ block stays short and the model isn't asked to reason over 6-digit Neo4j ids.
   sink** first; never drop `[SRC]`, `[SNK]`, or any `[INCLUDE→]/[INHERIT→]` marker. Record a
   `[TRUNCATED k nodes]` note so it's explicit.
 
+- **Guards.** An `if (<cond>) { …; throw|return|exit|die|continue|break }` that runs before a slice
+  statement, in an enclosing block, and tests a variable the slice uses is inserted before that
+  statement as one `[GRD]` line. Data dependence never reaches such checks. Detection reads only the
+  source text and never the patch, and applies to both slice variants on both checkouts.
+  `build_ft_dataset(include_guards=False)` hides them for an ablation.
+
 ## 5. Prompt wrapping + label (for QLoRA + scoring)
 
 Use the Qwen2.5 chat template. The **assistant target is a single deterministic line ending
@@ -98,7 +105,7 @@ identical, only `[SLICE]`/`[EDGES]` differ:
 | **cross-module** | full slice incl. `[INCLUDE→]/[INHERIT→]` hops + EDGES | our method |
 
 Labels (corpus v2, see `THREATS_TO_VALIDITY.md` §10): taken from the sample's `fix.diff`, never
-from the slicer verdict. A seed whose slice touches a line the fix changed is `label_source=patch`:
+from the slicer verdict. A seed whose slice (or a guard on it) touches a line the fix changed is `label_source=patch`:
 **positive** on the pre-fix (`vuln/`) checkout, **negative** on the post-fix (`fixed/`) one. A patch
 only in the sink's enclosing function makes the seed `ambiguous` (dropped); all other seeds are
 `background` negatives. One label per seed, shared by all three variants. The trainer keeps every

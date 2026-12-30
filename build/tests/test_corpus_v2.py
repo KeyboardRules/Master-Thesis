@@ -24,6 +24,7 @@ _pkg.__path__ = [os.path.join(REPO, "api-framework", "apis")]
 sys.modules.setdefault("apis", _pkg)
 
 from apis.patch_label import parse_unified_diff  # noqa: E402
+from apis.php_guards import find_guards, guards_for  # noqa: E402
 from apis import linearize as L  # noqa: E402
 import ft_data  # noqa: E402
 import corpus_stats  # noqa: E402
@@ -149,7 +150,7 @@ class TestPatchParse(unittest.TestCase):
         d = "--- a/x.php\n+++ b/x.php\n@@ -10,2 +10,3 @@\n a();\n+$v = intval($v);\n b($v);\n"
         p = parse_unified_diff(d)
         self.assertEqual(p.lines("pre", "x.php"), {10, 11})
-        self.assertEqual(p.lines("post", "x.php"), {11})
+        self.assertEqual(p.lines("post", "x.php"), {10, 11, 12})
 
     def test_trivial_only_hunk_is_ignored(self):
         d = ("--- a/x.php\n+++ b/x.php\n@@ -1,3 +1,4 @@\n <?php\n-use A\\B;\n+use A\\C;\n"
@@ -162,7 +163,7 @@ class TestPatchParse(unittest.TestCase):
         p = parse_unified_diff(d)
         self.assertEqual(p.lines("post", "new.php"), {2})
         self.assertEqual(list(p.files("pre")), ["y.php"])
-        self.assertEqual(p.lines("pre", "y.php"), {5})
+        self.assertEqual(p.lines("pre", "y.php"), {4, 5, 6})   # pure deletion: line + neighbours
 
 
 class TestRender(unittest.TestCase):
@@ -262,6 +263,76 @@ class TestLabels(unittest.TestCase):
         finally:
             sys.stdout = old
         self.assertEqual(code, 0, out.getvalue())
+
+
+GUARD_PRE = """<?php
+function find($q, $rules) {
+    $op = 'eq'; // if ($q) { return; }
+    foreach ($rules as $rule) {
+        $q->where($rule['field']);
+    }
+}
+"""
+GUARD_POST = GUARD_PRE.replace("""as $rule) {
+""", """as $rule) {
+        if (!allowed($rule['field'])) {
+            throw new Exception('Unknown {attribute');
+        }
+""")
+GUARD_DIFF = """--- a/g.php
++++ b/g.php
+@@ -4,2 +4,5 @@
+     foreach ($rules as $rule) {
++        if (!allowed($rule['field'])) {
++            throw new Exception('Unknown {attribute');
++        }
+         $q->where($rule['field']);
+"""
+
+
+class TestGuards(unittest.TestCase):
+    """The most common fix shape: an inserted early-exit check (358 of 977 fixes)."""
+
+    def build(self, side, **kw):
+        fx = Fixture()
+        self.addCleanup(fx.close)
+        path = f"{fx.root}/g.php"
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(GUARD_PRE if side == "pre" else GUARD_POST)
+        sink_ln = 5 if side == "pre" else 8
+        fn = node(50, path, 2, 500, 49, "AST_FUNC_DECL", name="", endlineno=sink_ln + 2)
+        loop, sink = node(51, path, 4, 500, 50), node(52, path, sink_ln, 500, 50, "AST_CALL")
+        fx.af.nodes.update({50: fn, 51: loop, 52: sink})
+        edges = [{"src": 51, "dst": 52, "rel": "REACHES", "var": "rule"}]
+        fx.full = fx.intra = FakeSlice(sink, [loop, sink], edges, witness=[51, 52])
+        return fx.build(side, parse_unified_diff(GUARD_DIFF), **kw)
+
+    def test_scanner(self):
+        self.assertEqual(find_guards(GUARD_PRE), [])               # the commented-out if
+        g, = find_guards(GUARD_POST)
+        self.assertEqual((g.start, g.end, g.scope_end), (5, 7, 9))
+        self.assertEqual(g.variables, {"$rule"})
+
+    def test_guard_only_protects_its_own_block_and_variables(self):
+        src = "<?php\nif ($a) {\n  if (!$x) return;\n  f($x);\n}\ng($x);\n"
+        gs = find_guards(src)
+        self.assertEqual(len(guards_for(gs, 4, {"$x"})), 1)
+        self.assertEqual(guards_for(gs, 6, {"$x"}), [])            # block already closed
+        self.assertEqual(guards_for(gs, 4, {"$y"}), [])            # unrelated variable
+
+    def test_both_sides_are_patch_tied(self):
+        pre, post = self.build("pre"), self.build("post")
+        self.assertEqual({(r["label"], r["label_source"]) for r in pre}, {("VULNERABLE", "patch")})
+        self.assertEqual({(r["label"], r["label_source"]) for r in post}, {("SAFE", "patch")})
+
+    def test_fix_is_visible_in_slice_variants(self):
+        pre, post = self.build("pre"), self.build("post")
+        for a, b in zip(pre, post):
+            self.assertNotIn("allowed(", a["prompt"])
+            self.assertIn("if (!allowed($rule['field'])) { throw new", " ".join(b["prompt"].replace("⟦t⟧", "").split()))
+        self.assertIn("[GRD]", post[0]["prompt"])
+        self.assertLess(post[0]["prompt"].index("allowed("), post[0]["prompt"].index("->where("))
+        self.assertNotIn("allowed(", self.build("post", include_guards=False)[0]["prompt"])
 
 
 class TestCorpusStats(unittest.TestCase):

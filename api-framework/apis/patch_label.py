@@ -83,7 +83,10 @@ def parse_unified_diff(text: str) -> Patch:
       * substantive deletions -> those old lines are the pre-fix evidence;
         a pure insertion (no substantive deletion) marks the two old lines around the
         insertion point instead, since the vulnerable code is "missing a check here";
-      * symmetric for the post-fix side (added lines, or the neighbours of a pure deletion).
+      * symmetric for the post-fix side (added lines, or the neighbours of a pure deletion);
+      * for a pure insertion/deletion the neighbours are marked on BOTH sides. Otherwise the
+        fixed counterpart of a vulnerable seed is lost whenever the slice runs past an inserted
+        check without containing it (seen live: 8 pre-fix seeds, 0 post-fix ones).
     """
     p = Patch()
     fo: Optional[str] = None      # old path (None for /dev/null)
@@ -98,17 +101,17 @@ def parse_unified_diff(text: str) -> Patch:
             return
         sub_del = [ln for ln, t in dels if not is_trivial(t)]
         sub_add = [ln for ln, t in adds if not is_trivial(t)]
+        # neighbours only mean something when the file exists on both sides
+        one_sided = bool(fo and fn) and bool(sub_del) != bool(sub_add)
         if fo:
             pre = p.pre.setdefault(fo, set())
-            if sub_del:
-                pre.update(sub_del)
-            elif sub_add:
+            pre.update(sub_del)
+            if one_sided:                                # pure insertion or pure deletion
                 pre.update(x for x in (run_o - 1, o) if x > 0)
         if fn:
             post = p.post.setdefault(fn, set())
-            if sub_add:
-                post.update(sub_add)
-            elif sub_del:
+            post.update(sub_add)
+            if one_sided:
                 post.update(x for x in (run_n - 1, n) if x > 0)
         dels, adds = [], []
 
